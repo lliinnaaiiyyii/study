@@ -1,0 +1,105 @@
+#ifndef _KEY_H
+#define _KEY_H
+
+#include "stm32f1xx_hal.h"
+
+/*============================================================================
+ * 硬件引脚定义（根据实际开发板修改）
+ *============================================================================*/
+#define KEY0        HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_4)   // 按键0输入
+#define KEY1        HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_3)   // 按键1输入
+#define KEY2        HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_2)   // 按键2输入
+#define WK_UP       HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0)   // 唤醒按键输入
+
+#define KEY0_PRES   1   // 按键0按下标识
+#define KEY1_PRES   2   // 按键1按下标识
+#define KEY2_PRES   3   // 按键2按下标识
+#define WKUP_PRES   4   // 唤醒键按下标识
+
+/*============================================================================
+ * 按键状态机枚举定义
+ *============================================================================*/
+
+/**
+ * @brief 按键状态机状态
+ * @note 去抖处理由外部完成，状态机输入为稳定电平
+ */
+typedef enum {
+    KEY_STATE_IDLE = 0,               ///< 空闲，无按键动作
+    KEY_STATE_PRESSED,                ///< 按键按下（已去抖，等待超时或释放）
+    KEY_STATE_LONG_PRESSED,           ///< 长按已触发
+    KEY_STATE_DOUBLE_CLICK_WAIT,      ///< 等待第二次点击（双击间隔内）
+    KEY_STATE_MAX                     ///< 状态总数（必须放在最后）
+} key_state_t;
+
+/**
+ * @brief 按键事件
+ * @note 事件由状态机根据电平变化和超时自动生成
+ */
+typedef enum {
+    KEY_EVT_PRESS_DOWN = 0,           ///< 电平下降沿（按下瞬间）
+    KEY_EVT_PRESS_UP,                 ///< 电平上升沿（释放瞬间）
+    KEY_EVT_LONG_PRESS_TIMEOUT,       ///< 长按超时
+    KEY_EVT_DOUBLE_CLICK_TIMEOUT,     ///< 双击间隔超时
+    KEY_EVT_MAX                       ///< 事件总数（必须放在最后）
+} key_event_t;
+
+/*============================================================================
+ * 状态机结构体定义
+ *============================================================================*/
+
+struct key_sm;   // 前向声明
+
+/**
+ * @brief 按键状态机配置参数
+ */
+typedef struct {
+    uint32_t long_press_ms;               ///< 长按超时时间（毫秒）
+    uint32_t double_click_interval_ms;    ///< 双击间隔时间（毫秒）
+    void (*on_click)(struct key_sm *sm);  ///< 单击回调（可选）
+    void (*on_double_click)(struct key_sm *sm); ///< 双击回调（可选）
+    void (*on_long_press)(struct key_sm *sm);   ///< 长按回调（可选）
+    void (*on_press)(struct key_sm *sm);        ///< 按下瞬间回调（可选）
+    void (*on_release)(struct key_sm *sm);      ///< 释放瞬间回调（可选）
+    uint8_t (*get_level)(void);           ///< 获取当前去抖后电平的函数（0=按下，1=释放）
+    uint32_t (*get_tick)(void);           ///< 获取系统时间戳的函数（毫秒）
+} key_sm_config_t;
+
+/**
+ * @brief 按键状态机实例
+ */
+typedef struct key_sm {
+    key_state_t state;                    ///< 当前状态
+    uint8_t last_level;                   ///< 上一次的电平值（用于检测边沿）
+    uint32_t press_tick;                  ///< 按下时刻的时间戳（用于长按计时）
+    uint32_t last_release_tick;           ///< 上次释放时刻（用于双击间隔计时）
+    key_sm_config_t cfg;                  ///< 配置参数（复制一份，避免外部修改）
+} key_sm_t;
+
+/*============================================================================
+ * 公共函数声明
+ *============================================================================*/
+
+/**
+ * @brief 初始化按键状态机
+ * @param sm     状态机实例指针
+ * @param cfg    配置参数（若为0，使用默认值）
+ * @note 默认配置：长按1000ms，双击间隔300ms，所有回调为空，必须提供 get_level 和 get_tick
+ */
+void key_sm_init(key_sm_t *sm, const key_sm_config_t *cfg);
+
+/**
+ * @brief 获取当前按键电平（用于组合按键查询）
+ * @param sm 状态机实例指针
+ * @return 0=按下，1=释放
+ */
+uint8_t key_sm_get_level(const key_sm_t *sm);
+
+/**
+ * @brief 处理按键状态机（应在定时中断中周期性调用）
+ * @param sm 状态机实例指针
+ * @note 建议在20ms定时中断中调用，以生成准确的超时事件
+ */
+void key_sm_process(key_sm_t *sm);
+
+#endif /* _KEY_H */

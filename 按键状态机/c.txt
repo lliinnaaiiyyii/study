@@ -1,0 +1,307 @@
+/**
+ * @file key.c
+ * @brief 按键状态机实现（表驱动、去抖前置、支持长按/双击/组合键）
+ * @note  本文件与 key.h 配套使用，需要在定时中断中周期性调用 key_sm_process()
+ */
+
+/*============================================================================
+ * 头文件包含
+ *============================================================================*/
+#include "key_new.h"            // 按键状态机头文件，包含枚举、结构体定义等
+#include <stdint.h>         // 标准整数类型定义，如 uint32_t
+
+/*============================================================================
+ * 类型定义
+ *============================================================================*/
+
+/// 按键状态转移动作函数指针类型
+/// 定义一个函数指针类型，指向参数为 key_sm_t*，返回值为 void 的函数
+typedef void (*key_action_t)(key_sm_t *);
+
+/*============================================================================
+ * 静态函数声明（这些函数仅在本文件中使用）
+ *============================================================================*/
+static void _on_press(key_sm_t *sm);        // 按下瞬间要执行的动作
+static void _on_release(key_sm_t *sm);      // 释放瞬间要执行的动作
+static void _on_long_press(key_sm_t *sm);   // 长按超时后要执行的动作
+static void _on_double_click(key_sm_t *sm); // 双击等待超时（即单击）要执行的动作
+static void _no_action(key_sm_t *sm);       // 什么也不做的空动作
+
+/*============================================================================
+ * 状态转移表（二维数组）
+ *============================================================================*/
+
+/**
+ * @brief 状态转移动作表
+ * 
+ * 行：当前状态（key_state_t）
+ * 列：发生的事件（key_event_t）
+ * 值：对应的动作函数（key_action_t）
+ * 
+ * 该表定义了在某个状态下发生某个事件时，应该调用哪个函数。
+ * 表中填入了所有 (状态, 事件) 组合，无动作的条目填入 _no_action。
+ */
+static const key_action_t action_table[KEY_STATE_MAX][KEY_EVT_MAX] = {
+    /* ========== 状态：KEY_STATE_IDLE（空闲） ========== */
+    {
+        // 当在空闲状态下，检测到按下事件
+        [KEY_EVT_PRESS_DOWN]         = _on_press,
+        // 空闲状态下检测到释放事件（理论上不会发生，但填上无动作）
+        [KEY_EVT_PRESS_UP]           = _no_action,
+        // 空闲状态下不会产生长按超时事件，填无动作
+        [KEY_EVT_LONG_PRESS_TIMEOUT] = _no_action,
+        // 空闲状态下不会产生双击超时事件，填无动作
+        [KEY_EVT_DOUBLE_CLICK_TIMEOUT] = _no_action,
+    },
+    /* ========== 状态：KEY_STATE_PRESSED（已按下，等待释放或长按） ========== */
+    {
+        // 已按下状态再次按下（抖动或重复）忽略
+        [KEY_EVT_PRESS_DOWN]         = _no_action,
+        // 释放事件：调用 _on_release 处理
+        [KEY_EVT_PRESS_UP]           = _on_release,
+        // 长按超时事件：调用 _on_long_press 处理
+        [KEY_EVT_LONG_PRESS_TIMEOUT] = _on_long_press,
+        // 此状态下不会出现双击超时，填无动作
+        [KEY_EVT_DOUBLE_CLICK_TIMEOUT] = _no_action,
+    },
+    /* ========== 状态：KEY_STATE_LONG_PRESSED（长按已触发） ========== */
+    {
+        // 长按状态下再次按下忽略
+        [KEY_EVT_PRESS_DOWN]         = _no_action,
+        // 释放事件：调用 _on_release 处理（结束长按）
+        [KEY_EVT_PRESS_UP]           = _on_release,
+        // 长按只触发一次，再次超时忽略
+        [KEY_EVT_LONG_PRESS_TIMEOUT] = _no_action,
+        // 此状态下不会出现双击超时，填无动作
+        [KEY_EVT_DOUBLE_CLICK_TIMEOUT] = _no_action,
+    },
+    /* ========== 状态：KEY_STATE_DOUBLE_CLICK_WAIT（等待第二次点击） ========== */
+    {
+        // 等待期间再次按下：表示第二次点击，调用 _on_press 处理
+        [KEY_EVT_PRESS_DOWN]         = _on_press,
+        // 等待期间释放忽略（因为已经释放过一次，等待的是第二次按下）
+        [KEY_EVT_PRESS_UP]           = _no_action,
+        // 等待期间不会产生长按超时，填无动作
+        [KEY_EVT_LONG_PRESS_TIMEOUT] = _no_action,
+        // 等待超时：没有等到第二次点击，调用 _on_double_click（触发单击）
+        [KEY_EVT_DOUBLE_CLICK_TIMEOUT] = _on_double_click,
+    },
+};
+
+/*============================================================================
+ * 静态动作函数实现
+ *============================================================================*/
+
+/**
+ * @brief 按下瞬间动作
+ * @param sm 按键状态机实例指针
+ * 
+ * 作用：记录按下时刻的时间戳，并调用用户注册的 on_press 回调（如果有）。
+ */
+static void _on_press(key_sm_t *sm) {
+    // 记录当前时刻（毫秒），用于后续长按计时
+    sm->press_tick = sm->cfg.get_tick();
+    // 如果用户配置了按下回调函数，则调用它
+    if (sm->cfg.on_press != 0) {
+        sm->cfg.on_press(sm);
+    }
+}
+
+/**
+ * @brief 释放瞬间动作
+ * @param sm 按键状态机实例指针
+ * 
+ * 作用：根据当前状态决定是单击、双击还是长按结束。
+ *       如果是 PRESSED 状态释放，可能进入双击等待或直接触发单击。
+ *       如果是 LONG_PRESSED 状态释放，则触发释放回调后回到空闲。
+ */
+static void _on_release(key_sm_t *sm) {
+    uint32_t now = sm->cfg.get_tick();                     // 当前时刻
+    uint32_t press_duration = now - sm->press_tick;        // 按下持续时间（未使用，可保留）
+    uint32_t last_interval = now - sm->last_release_tick;  // 距离上次释放的时间间隔
+
+    // 根据当前状态进行不同处理
+    switch (sm->state) {
+        case KEY_STATE_PRESSED:
+            // 状态为“已按下但未触发长按”时释放，可能是单击或双击的一部分
+            sm->last_release_tick = now;  // 记录本次释放时刻，用于双击检测
+            if (last_interval < sm->cfg.double_click_interval_ms) {
+                // 如果两次释放的间隔小于双击间隔，说明是双击的第二次释放
+                // 触发双击回调，并直接回到空闲状态
+                if (sm->cfg.on_double_click != 0) {
+                    sm->cfg.on_double_click(sm);
+                }
+                sm->state = KEY_STATE_IDLE;
+            } else {
+                // 否则进入“等待第二次点击”状态，如果等待超时未发生第二次点击，则触发单击
+                sm->state = KEY_STATE_DOUBLE_CLICK_WAIT;
+                // 注意：超时事件由 key_sm_process 中根据时间差生成
+            }
+            break;
+
+        case KEY_STATE_LONG_PRESSED:
+            // 长按后的释放：调用释放回调，然后回到空闲
+            if (sm->cfg.on_release != 0) {
+                sm->cfg.on_release(sm);
+            }
+            sm->state = KEY_STATE_IDLE;
+            break;
+
+        default:
+            // 其他状态（如 DOUBLE_CLICK_WAIT 状态）下释放忽略
+            break;
+    }
+}
+
+/**
+ * @brief 长按超时动作
+ * @param sm 按键状态机实例指针
+ * 
+ * 作用：当按键按下的时间超过 long_press_ms 时调用，触发长按回调，并进入长按状态。
+ */
+static void _on_long_press(key_sm_t *sm) {
+    sm->state = KEY_STATE_LONG_PRESSED;       // 状态切换到“长按已触发”
+    if (sm->cfg.on_long_press != 0) {
+        sm->cfg.on_long_press(sm);            // 调用用户的长按回调
+    }
+}
+
+/**
+ * @brief 双击等待超时动作（即未等到第二次点击）
+ * @param sm 按键状态机实例指针
+ * 
+ * 作用：在等待第二次点击期间，若超过 double_click_interval_ms 没有新的按下，
+ *       则认为是一次单击，触发单击回调，并回到空闲状态。
+ */
+static void _on_double_click(key_sm_t *sm) {
+    // 超时未等到第二次点击，视为单击
+    if (sm->cfg.on_click != 0) {
+        sm->cfg.on_click(sm);                 // 调用用户的单击回调
+    }
+    sm->state = KEY_STATE_IDLE;               // 回到空闲状态
+}
+
+/**
+ * @brief 无动作（保持状态不变）
+ * @param sm 按键状态机实例指针
+ * 
+ * 作用：什么都不做，用于状态转移表中无需执行任何动作的条目。
+ *      使用 (void)sm 避免编译器警告未使用的参数。
+ */
+static void _no_action(key_sm_t *sm) {
+    (void)sm;   // 显式地忽略参数，防止编译器产生“未使用参数”警告
+}
+
+/*============================================================================
+ * 公开函数实现
+ *============================================================================*/
+
+/**
+ * @brief 初始化按键状态机
+ * @param sm     状态机实例指针
+ * @param cfg    配置参数指针（若为0，则使用默认参数）
+ * 
+ * 作用：将用户配置（或默认配置）复制到状态机实例中，并初始化内部变量。
+ */
+void key_sm_init(key_sm_t *sm, const key_sm_config_t *cfg) {
+    // 定义默认配置（所有回调为0，长按1秒，双击间隔300ms）
+    static const key_sm_config_t default_cfg = {
+        .long_press_ms = 1000,
+        .double_click_interval_ms = 300,
+        .on_click = 0,
+        .on_double_click = 0,
+        .on_long_press = 0,
+        .on_press = 0,
+        .on_release = 0,
+        .get_level = 0,
+        .get_tick = 0,
+    };
+
+    // 如果 cfg 非0（即用户传入了配置），则使用用户的配置，否则使用默认配置
+    if (cfg != 0) {
+        sm->cfg = *cfg;           // 结构体整体赋值，复制所有参数
+    } else {
+        sm->cfg = default_cfg;    // 使用默认配置
+    }
+
+    // 初始化状态机变量
+    sm->state = KEY_STATE_IDLE;   // 初始状态为空闲
+    sm->last_level = 1;           // 默认上一次电平为1（释放），因为高电平表示释放
+    sm->press_tick = 0;           // 按下时刻清零
+    sm->last_release_tick = 0;    // 上次释放时刻清零
+}
+
+/**
+ * @brief 获取当前按键电平（用于组合按键查询）
+ * @param sm 状态机实例指针
+ * @return 0=按下，1=释放
+ * 
+ * 作用：调用用户提供的 get_level 函数返回当前按键的稳定电平。
+ *       如果用户没有提供该函数，则默认返回1（释放）。
+ */
+uint8_t key_sm_get_level(const key_sm_t *sm) {
+    if (sm->cfg.get_level != 0) {
+        return sm->cfg.get_level();   // 调用用户函数获取电平
+    }
+    return 1;   // 默认返回释放状态
+}
+
+/**
+ * @brief 处理按键状态机（应在定时中断中周期性调用）
+ * @param sm 状态机实例指针
+ * 
+ * 作用：读取当前电平，检测边沿和超时，生成事件，然后查表执行对应的动作。
+ *       该函数应每20ms左右调用一次，以确保超时检测准确。
+ */
+void key_sm_process(key_sm_t *sm) {
+    // 检查必要的函数指针是否存在，若不存在则无法工作，直接返回
+    if (sm->cfg.get_level == 0 || sm->cfg.get_tick == 0) {
+        return;
+    }
+
+    uint8_t current_level = sm->cfg.get_level();   // 获取当前去抖后的电平（0按下，1释放）
+    uint32_t now = sm->cfg.get_tick();              // 获取当前系统毫秒数
+    key_event_t event = KEY_EVT_MAX;               // 初始化为无效事件（值等于 KEY_EVT_MAX）
+
+    // 1. 边沿检测：比较当前电平与上一次电平，产生按下或释放事件
+    if (current_level != sm->last_level) {
+        if (current_level == 0) {
+            // 电平从1变为0：按下事件
+            event = KEY_EVT_PRESS_DOWN;
+        } else {
+            // 电平从0变为1：释放事件
+            event = KEY_EVT_PRESS_UP;
+        }
+        sm->last_level = current_level;   // 更新记录的电平，用于下一次比较
+    }
+    // 2. 若无边沿变化，则根据当前状态判断是否产生超时事件
+    else {
+        switch (sm->state) {
+            case KEY_STATE_PRESSED:
+                // 在“按下”状态，如果按下持续时间达到长按阈值，产生长按超时事件
+                if (now - sm->press_tick >= sm->cfg.long_press_ms) {
+                    event = KEY_EVT_LONG_PRESS_TIMEOUT;
+                }
+                break;
+            case KEY_STATE_DOUBLE_CLICK_WAIT:
+                // 在“等待第二次点击”状态，如果距离上次释放时间超过双击间隔，产生双击超时事件
+                if (now - sm->last_release_tick >= sm->cfg.double_click_interval_ms) {
+                    event = KEY_EVT_DOUBLE_CLICK_TIMEOUT;
+                }
+                break;
+            default:
+                // 其他状态无需超时事件
+                break;
+        }
+    }
+
+    // 3. 如果产生了有效事件（event < KEY_EVT_MAX），则查表执行对应的动作
+    if (event < KEY_EVT_MAX) {
+        // 从动作表中取出该状态和事件对应的动作函数
+        key_action_t action = action_table[sm->state][event];
+        // 如果动作不是 _no_action（即不是空动作），则调用它
+        if (action != _no_action) {
+            action(sm);   // 执行动作，动作函数内部可能会改变状态
+        }
+    }
+}
